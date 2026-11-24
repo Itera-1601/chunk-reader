@@ -102,6 +102,17 @@ h2 { font-size: 19px; margin: 0 0 12px; }
 .field input[type=text] { font: 16px var(--f-ui); padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); }
 .field input[type=file] { font-size: 14px; color: var(--fg); }
 .sheet-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.sub a { color: var(--accent); font-weight: 500; }
+.pick {
+  position: relative; display: grid; gap: 4px; padding: 16px;
+  border: 1.5px dashed var(--accent); border-radius: 12px; background: var(--accent-soft); cursor: pointer;
+}
+.pick-title { font-size: 16px; font-weight: 600; color: var(--accent); }
+.pick-sub { font-size: 13px; color: var(--muted); }
+.pick input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.link { justify-self: start; background: none; border: 0; color: var(--muted); font-size: 14px; padding: 4px 0; cursor: pointer; }
+.manual { display: grid; gap: 14px; padding: 12px 0 0; border-top: 1px solid var(--line); }
+.busy { font-size: 14px; color: var(--accent); margin: 0; }
 .error { color: var(--danger); font-size: 14px; margin: 0; }
 
 /* Reader */

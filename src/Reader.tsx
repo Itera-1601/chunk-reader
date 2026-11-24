@@ -253,7 +253,15 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       <header className="reader-head">
         <button className="back" onClick={onBack}>‹ 再生リスト</button>
         <h1>{item.title}</h1>
-        <p className="sub">行をタップすると、その英文から音声が流れます。</p>
+        <p className="sub">
+          行をタップすると、その英文から音声が流れます。
+          {item.source && (
+            <>
+              {' '}
+              <a href={item.source} target="_blank" rel="noopener noreferrer">YouTubeで見る</a>
+            </>
+          )}
+        </p>
       </header>
 
       <div className="bar">

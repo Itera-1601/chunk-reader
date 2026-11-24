@@ -9,6 +9,7 @@ export type Item = {
   cues: Cue[]
   audio: Blob
   audioName: string
+  source?: string
   duration?: number
   lastPos?: number
 }

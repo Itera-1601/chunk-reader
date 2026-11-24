@@ -16,3 +16,12 @@ npm ci
 npm run dev
 ```
 GitHub Pagesへは `main` へのpushで自動公開（`.github/workflows/deploy.yml`）。
+
+## まとめファイル（.chunk）
+音声と英日台本を1つにしたファイル。アプリの「＋ 追加」で選ぶだけで取り込める（複数可）。
+
+作り方：
+```
+python3 tools/make_chunk.py --title "タイトル" --srt 英日字幕.srt --audio 音声.m4a --source https://youtu.be/xxxx -o out.chunk
+```
+形式：`CHNK1\n` + JSONヘッダ長(uint32 BE) + JSON（title, source, audioType, cues）+ 音声バイト列

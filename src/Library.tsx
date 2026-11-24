@@ -43,7 +43,7 @@ export default function Library({ onOpen }: { onOpen: (id: number) => void }) {
         <div className="empty-state">
           <p className="empty-title">まだ何も入っていません</p>
           <p>
-            「＋ 追加」から、音声ファイル（.m4a / .mp3）と英日字幕ファイル（.srt）を選んでください。取り込んだデータはこのiPhoneの中に保存され、オフラインでも再生できます。
+            「＋ 追加」から、まとめファイル（.chunk）を選んでください。音声ファイルと英日字幕ファイル（.srt）を別々に選ぶこともできます。取り込んだデータはこのiPhoneの中に保存され、オフラインでも再生できます。
           </p>
         </div>
       ) : (
@@ -66,7 +66,7 @@ export default function Library({ onOpen }: { onOpen: (id: number) => void }) {
       )}
 
       <footer className="lib-foot">{usage}</footer>
-      {importing && <ImportSheet onClose={() => setImporting(false)} onDone={(id) => { setImporting(false); onOpen(id) }} />}
+      {importing && <ImportSheet onClose={() => setImporting(false)} onDone={(id) => { setImporting(false); if (id != null) onOpen(id) }} />}
     </div>
   )
 }
