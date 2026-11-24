@@ -1,0 +1,35 @@
+import Dexie, { type Table } from 'dexie'
+
+export type Cue = { s: number; e: number; en: string; ja: string }
+
+export type Item = {
+  id?: number
+  title: string
+  createdAt: number
+  cues: Cue[]
+  audio: Blob
+  audioName: string
+  duration?: number
+  lastPos?: number
+}
+
+/** Everything lives on the device: titles, subtitles and the audio itself. */
+class ReaderDB extends Dexie {
+  items!: Table<Item, number>
+  constructor() {
+    super('chunk-reader')
+    this.version(1).stores({ items: '++id, createdAt' })
+  }
+}
+
+export const db = new ReaderDB()
+
+/** Ask the browser not to evict our data under storage pressure (best effort). */
+export async function requestPersist(): Promise<boolean> {
+  try {
+    if (navigator.storage?.persisted && (await navigator.storage.persisted())) return true
+    return (await navigator.storage?.persist?.()) ?? false
+  } catch {
+    return false
+  }
+}
