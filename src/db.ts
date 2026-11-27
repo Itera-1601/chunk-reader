@@ -12,7 +12,13 @@ export type Item = {
   source?: string
   duration?: number
   lastPos?: number
+  /** Saved A–B repeat range, as cue indexes (inclusive). */
+  rangeA?: number
+  rangeB?: number
 }
+
+export const isVideo = (it: Pick<Item, 'audio' | 'audioName'>) =>
+  it.audio.type.startsWith('video/') || /\.(mp4|mov|m4v)$/i.test(it.audioName)
 
 /** Everything lives on the device: titles, subtitles and the audio itself. */
 class ReaderDB extends Dexie {

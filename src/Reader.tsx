@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { db, type Item } from './db'
+import { db, isVideo, type Item } from './db'
 import { fmt } from './srt'
 
 type Mode = 'show' | 'hide' | 'off'
+type Repeat = 'off' | 'line' | 'range' | 'all'
+
 const RATES: [number, string][] = [
   [1, '1.0×'],
   [0.75, '0.75×'],
   [0.9, '0.9×'],
   [1.25, '1.25×'],
 ]
+const REPEATS: [Repeat, string][] = [
+  ['off', 'オフ'],
+  ['line', '1行'],
+  ['range', '区間'],
+  ['all', '全体'],
+]
+const LONG_PRESS_MS = 450
 
 function load<T>(key: string, fallback: T): T {
   try {
@@ -53,26 +62,80 @@ function Highlight({ text, q }: { text: string; q: string }) {
   )
 }
 
+const Icon = {
+  prev: (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M6 5v14M19 5l-9 7 9 7z" />
+    </svg>
+  ),
+  next: (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M18 5v14M5 5l9 7-9 7z" />
+    </svg>
+  ),
+  play: (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M8 5v14l11-7z" />
+    </svg>
+  ),
+  pause: (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="6" y="5" width="4" height="14" rx="1" />
+      <rect x="14" y="5" width="4" height="14" rx="1" />
+    </svg>
+  ),
+  search: (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <circle cx="11" cy="11" r="7" />
+      <path d="M20 20l-4-4" />
+    </svg>
+  ),
+  more: (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <circle cx="5" cy="12" r="2" />
+      <circle cx="12" cy="12" r="2" />
+      <circle cx="19" cy="12" r="2" />
+    </svg>
+  ),
+  shrink: (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />
+    </svg>
+  ),
+  grow: (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+    </svg>
+  ),
+}
+
 export default function Reader({ id, onBack }: { id: number; onBack: () => void }) {
   const [item, setItem] = useState<Item | null | undefined>(undefined)
   const [src, setSrc] = useState('')
   const [mode, setMode] = useState<Mode>(() => load('mode', 'show'))
   const [slash, setSlash] = useState<boolean>(() => load('slash', true))
   const [follow, setFollow] = useState<boolean>(() => load('follow', true))
+  const [repeat, setRepeat] = useState<Repeat>(() => load('repeat', 'off'))
+  const [smallVideo, setSmallVideo] = useState<boolean>(() => load('smallVideo', false))
   const [query, setQuery] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
   const [shown, setShown] = useState<Set<number>>(new Set())
   const [cur, setCur] = useState(-1)
   const [playing, setPlaying] = useState(false)
   const [time, setTime] = useState(0)
   const [dur, setDur] = useState(0)
-  const [loop, setLoop] = useState(false)
   const [rateIdx, setRateIdx] = useState(0)
   const [msg, setMsg] = useState('')
+  const [rangeA, setRangeA] = useState<number | null>(null)
+  const [rangeB, setRangeB] = useState<number | null>(null)
+  const [loops, setLoops] = useState(0)
 
-  const au = useRef<HTMLAudioElement>(null)
-  const loopIdx = useRef(-1)
+  const media = useRef<HTMLMediaElement | null>(null)
+  const lineLoop = useRef(-1)
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
+  const press = useRef<{ timer: number; x: number; y: number; fired: boolean } | null>(null)
 
   useEffect(() => {
     let url = ''
@@ -82,6 +145,8 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
         url = URL.createObjectURL(it.audio)
         setSrc(url)
         if (it.duration) setDur(it.duration)
+        if (it.rangeA != null) setRangeA(it.rangeA)
+        if (it.rangeB != null) setRangeB(it.rangeB)
       }
     })
     return () => {
@@ -92,8 +157,19 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   useEffect(() => store('mode', mode), [mode])
   useEffect(() => store('slash', slash), [slash])
   useEffect(() => store('follow', follow), [follow])
+  useEffect(() => store('repeat', repeat), [repeat])
+  useEffect(() => store('smallVideo', smallVideo), [smallVideo])
 
   const cues = item?.cues ?? []
+  const video = item ? isVideo(item) : false
+
+  // A complete range, ordered start → end.
+  const range = useMemo(() => {
+    if (rangeA == null || rangeB == null || !cues[rangeA] || !cues[rangeB]) return null
+    const a = Math.min(rangeA, rangeB)
+    const b = Math.max(rangeA, rangeB)
+    return { a, b, s: cues[a].s, e: cues[b].e }
+  }, [rangeA, rangeB, cues])
 
   const idxAt = useCallback(
     (t: number) => {
@@ -114,62 +190,81 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
 
   const showMsg = (t: string) => {
     setMsg(t)
-    window.setTimeout(() => setMsg(''), 4000)
+    window.setTimeout(() => setMsg(''), 3500)
+  }
+
+  const seekTo = (t: number) => {
+    const m = media.current
+    if (!m) return
+    const go = () => {
+      try {
+        m.currentTime = t
+      } catch {
+        /* not seekable yet */
+      }
+    }
+    if (m.readyState >= 1) go()
+    else m.addEventListener('loadedmetadata', go, { once: true })
   }
 
   const playFrom = useCallback(
     (i: number) => {
-      const a = au.current
-      if (!a || cues.length === 0) return
+      const m = media.current
+      if (!m || cues.length === 0) return
       i = Math.max(0, Math.min(cues.length - 1, i))
-      if (loop) loopIdx.current = i
+      lineLoop.current = i
       const t = cues[i].s
       setCur(i)
-      const seek = () => {
-        try {
-          a.currentTime = t
-        } catch {
-          /* not seekable yet */
-        }
-      }
-      if (a.readyState >= 1) seek()
-      else a.addEventListener('loadedmetadata', seek, { once: true })
+      seekTo(t)
       // play() must be called inside the tap for iOS to allow sound.
-      const p = a.play()
+      const p = m.play()
       p?.then(() => {
-        if (Math.abs(a.currentTime - t) > 1) seek()
-      }).catch(() => showMsg('音声を再生できませんでした。もう一度タップしてください。'))
+        if (Math.abs(m.currentTime - t) > 1) seekTo(t)
+      }).catch(() => showMsg('再生できませんでした。もう一度タップしてください。'))
     },
-    [cues, loop],
+    [cues], // eslint-disable-line react-hooks/exhaustive-deps
   )
 
-  // Restore the last position once the audio is ready.
+  // Restore the last position once the media is ready.
   useEffect(() => {
-    const a = au.current
-    if (!a || !item?.lastPos) return
+    const m = media.current
+    if (!m || !item?.lastPos) return
     const restore = () => {
       try {
-        a.currentTime = item.lastPos!
+        m.currentTime = item.lastPos!
       } catch {
         /* ignore */
       }
       setTime(item.lastPos!)
       setCur(idxAt(item.lastPos!))
     }
-    if (a.readyState >= 1) restore()
-    else a.addEventListener('loadedmetadata', restore, { once: true })
+    if (m.readyState >= 1) restore()
+    else m.addEventListener('loadedmetadata', restore, { once: true })
   }, [src]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Whole-track repeat uses the element's own loop flag.
+  useEffect(() => {
+    if (media.current) media.current.loop = repeat === 'all'
+  }, [repeat, src])
+
   const onTime = () => {
-    const a = au.current!
-    const t = a.currentTime
-    if (loopIdx.current >= 0 && cues[loopIdx.current] && t >= cues[loopIdx.current].e) {
-      a.currentTime = cues[loopIdx.current].s
+    const m = media.current!
+    const t = m.currentTime
+    if (repeat === 'line' && lineLoop.current >= 0 && cues[lineLoop.current] && t >= cues[lineLoop.current].e) {
+      m.currentTime = cues[lineLoop.current].s
+      return
+    }
+    if (repeat === 'range' && range && !m.paused && t >= range.e) {
+      m.currentTime = range.s
+      setLoops((n) => n + 1)
       return
     }
     setTime(t)
     const i = idxAt(t)
-    if (i !== cur) setCur(i)
+    if (i !== cur) {
+      setCur(i)
+      if (repeat !== 'line') lineLoop.current = i
+    }
     if (Math.abs(t - lastSaved.current) > 5) {
       lastSaved.current = t
       db.items.update(id, { lastPos: t }).catch(() => {})
@@ -182,8 +277,9 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const el = listRef.current?.querySelector<HTMLElement>(`[data-i="${cur}"]`)
     if (!el) return
     const b = el.getBoundingClientRect()
-    if (b.top < 120 || b.bottom > window.innerHeight - 150) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
-  }, [cur, follow])
+    const top = video ? (smallVideo ? 200 : 360) : 120
+    if (b.top < top || b.bottom > window.innerHeight - 190) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, [cur, follow, video, smallVideo])
 
   // Lock screen / AirPods controls.
   useEffect(() => {
@@ -191,38 +287,101 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     if (!ms || !item) return
     try {
       ms.metadata = new MediaMetadata({ title: item.title, artist: 'Chunk Reader' })
-      ms.setActionHandler('play', () => au.current?.play())
-      ms.setActionHandler('pause', () => au.current?.pause())
-      ms.setActionHandler('previoustrack', () => playFrom(idxAt(au.current?.currentTime ?? 0) - 1))
-      ms.setActionHandler('nexttrack', () => playFrom(idxAt(au.current?.currentTime ?? 0) + 1))
+      ms.setActionHandler('play', () => media.current?.play())
+      ms.setActionHandler('pause', () => media.current?.pause())
+      ms.setActionHandler('previoustrack', () => playFrom(idxAt(media.current?.currentTime ?? 0) - 1))
+      ms.setActionHandler('nexttrack', () => playFrom(idxAt(media.current?.currentTime ?? 0) + 1))
     } catch {
       /* not supported */
     }
   }, [item, playFrom, idxAt])
 
-  const toggleLoop = () => {
-    const on = !loop
-    setLoop(on)
-    loopIdx.current = on ? Math.max(0, idxAt(au.current?.currentTime ?? 0)) : -1
+  const saveRange = (a: number | null, b: number | null) => {
+    setRangeA(a)
+    setRangeB(b)
+    setLoops(0)
+    db.items.update(id, { rangeA: a ?? undefined, rangeB: b ?? undefined }).catch(() => {})
+  }
+
+  // Long-press a line: first sets A, second sets B, a third starts a new range.
+  const markRange = (i: number) => {
+    if (rangeA == null || rangeB != null) {
+      saveRange(i, null)
+      showMsg('始点（A）を設定しました。終点にしたい行を長押ししてください。')
+    } else {
+      saveRange(rangeA, i)
+      setRepeat('range')
+      const a = Math.min(rangeA, i)
+      showMsg(`区間を設定しました（${Math.abs(i - rangeA) + 1}行）。`)
+      playFrom(a)
+    }
+  }
+
+  const clearRange = () => {
+    saveRange(null, null)
+    if (repeat === 'range') setRepeat('off')
+  }
+
+  const onPressStart = (i: number, e: React.PointerEvent) => {
+    if (press.current) window.clearTimeout(press.current.timer)
+    const state = { x: e.clientX, y: e.clientY, fired: false, timer: 0 }
+    state.timer = window.setTimeout(() => {
+      state.fired = true
+      markRange(i)
+    }, LONG_PRESS_MS)
+    press.current = state
+  }
+  const onPressMove = (e: React.PointerEvent) => {
+    const p = press.current
+    if (p && !p.fired && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) {
+      window.clearTimeout(p.timer)
+      press.current = null
+    }
+  }
+  const onPressEnd = () => {
+    const p = press.current
+    if (p && !p.fired) window.clearTimeout(p.timer)
+  }
+
+  const onRowTap = (i: number, target: HTMLElement) => {
+    if (press.current?.fired) {
+      press.current = null
+      return
+    }
+    press.current = null
+    if (mode === 'hide' && target.closest('.ja') && !shown.has(i)) {
+      setShown(new Set(shown).add(i))
+      return
+    }
+    playFrom(i)
+  }
+
+  const chooseRepeat = (r: Repeat) => {
+    setRepeat(r)
+    setLoops(0)
+    const m = media.current
+    if (r === 'line') lineLoop.current = Math.max(0, idxAt(m?.currentTime ?? 0))
+    if (r === 'range' && !range) showMsg('行を長押しして、区間の始点（A）を決めてください。')
   }
   const cycleRate = () => {
     const n = (rateIdx + 1) % RATES.length
     setRateIdx(n)
-    if (au.current) au.current.playbackRate = RATES[n][0]
+    if (media.current) media.current.playbackRate = RATES[n][0]
   }
   const togglePlay = () => {
-    const a = au.current
-    if (!a) return
-    if (a.paused) {
-      if (cur < 0) playFrom(0)
-      else a.play().catch(() => showMsg('音声を再生できませんでした。'))
-    } else a.pause()
+    const m = media.current
+    if (!m) return
+    if (m.paused) {
+      if (repeat === 'range' && range && (m.currentTime < range.s || m.currentTime >= range.e)) playFrom(range.a)
+      else if (cur < 0) playFrom(0)
+      else m.play().catch(() => showMsg('再生できませんでした。'))
+    } else m.pause()
   }
   const back = () => {
-    const a = au.current
-    if (!a) return
-    const i = idxAt(a.currentTime)
-    playFrom(i >= 0 && a.currentTime - cues[i].s > 1.5 ? i : i - 1)
+    const m = media.current
+    if (!m) return
+    const i = idxAt(m.currentTime)
+    playFrom(i >= 0 && m.currentTime - cues[i].s > 1.5 ? i : i - 1)
   }
 
   const q = query.trim().toLowerCase()
@@ -230,14 +389,6 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     () => cues.map((c, i) => ({ c, i })).filter(({ c }) => !q || c.en.toLowerCase().includes(q) || c.ja.toLowerCase().includes(q)),
     [cues, q],
   )
-
-  const onRowTap = (i: number, target: HTMLElement) => {
-    if (mode === 'hide' && target.closest('.ja') && !shown.has(i)) {
-      setShown(new Set(shown).add(i))
-      return
-    }
-    playFrom(i)
-  }
 
   if (item === undefined) return <div className="page" />
   if (item === null)
@@ -248,121 +399,204 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       </div>
     )
 
+  const mediaProps = {
+    src,
+    preload: 'auto' as const,
+    onTimeUpdate: onTime,
+    onPlay: () => setPlaying(true),
+    onPause: () => {
+      setPlaying(false)
+      if (media.current) db.items.update(id, { lastPos: media.current.currentTime }).catch(() => {})
+    },
+    onLoadedMetadata: (e: React.SyntheticEvent<HTMLMediaElement>) => {
+      const d = e.currentTarget.duration
+      if (isFinite(d)) setDur(d)
+      e.currentTarget.loop = repeat === 'all'
+    },
+    onError: () => showMsg('ファイルを読み込めませんでした。'),
+  }
+
+  const pendingA = rangeA != null && rangeB == null ? rangeA : null
+  const pct = (t: number) => (dur ? `${Math.min(100, Math.max(0, (t / dur) * 100))}%` : '0%')
+
   return (
-    <div className={`page reader mode-${mode}${slash ? '' : ' noslash'}`}>
+    <div className={`page reader mode-${mode}${slash ? '' : ' noslash'}${video ? ' has-video' : ''}`}>
       <header className="reader-head">
         <button className="back" onClick={onBack}>‹ 再生リスト</button>
         <h1>{item.title}</h1>
-        <p className="sub">
-          行をタップすると、その英文から音声が流れます。
-          {item.source && (
-            <>
-              {' '}
-              <a href={item.source} target="_blank" rel="noopener noreferrer">YouTubeで見る</a>
-            </>
-          )}
-        </p>
+        {!video && (
+          <p className="sub">
+            行をタップで再生、長押しで区間リピートを設定できます。
+            {item.source && (
+              <>
+                {' '}
+                <a href={item.source} target="_blank" rel="noopener noreferrer">YouTubeで見る</a>
+              </>
+            )}
+          </p>
+        )}
       </header>
 
-      <div className="bar">
-        <div className="seg" role="group" aria-label="日本語訳の表示">
-          {(
-            [
-              ['show', '訳あり'],
-              ['hide', 'タップで訳'],
-              ['off', '英語のみ'],
-            ] as [Mode, string][]
-          ).map(([m, label]) => (
-            <button key={m} aria-pressed={mode === m} onClick={() => { setMode(m); setShown(new Set()) }}>
-              {label}
+      <div className="sticky-top">
+        {video && (
+          <div className={`video-wrap${smallVideo ? ' small' : ''}`}>
+            <video ref={(el) => { media.current = el }} playsInline {...mediaProps} />
+            <button className="video-size" aria-label={smallVideo ? '映像を大きくする' : '映像を小さくする'} onClick={() => setSmallVideo(!smallVideo)}>
+              {smallVideo ? Icon.grow : Icon.shrink}
             </button>
-          ))}
+          </div>
+        )}
+        <div className="bar">
+          <div className="seg" role="group" aria-label="日本語訳の表示">
+            {(
+              [
+                ['show', '訳あり'],
+                ['hide', 'タップで訳'],
+                ['off', '英語のみ'],
+              ] as [Mode, string][]
+            ).map(([m, label]) => (
+              <button key={m} aria-pressed={mode === m} onClick={() => { setMode(m); setShown(new Set()) }}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <button className="icon-btn" aria-label="検索" aria-pressed={searchOpen} onClick={() => { setSearchOpen(!searchOpen); if (searchOpen) setQuery('') }}>
+            {Icon.search}
+          </button>
+          <div className="menu-anchor">
+            <button className="icon-btn" aria-label="表示の設定" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>
+              {Icon.more}
+            </button>
+            {menuOpen && (
+              <div className="menu" role="menu">
+                <label className="menu-row">
+                  <input type="checkbox" checked={slash} onChange={(e) => setSlash(e.target.checked)} />
+                  ／で区切りを表示
+                </label>
+                <label className="menu-row">
+                  <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
+                  再生中の行に自動スクロール
+                </label>
+                {item.source && (
+                  <a className="menu-row" href={item.source} target="_blank" rel="noopener noreferrer">YouTubeで見る</a>
+                )}
+              </div>
+            )}
+          </div>
+          {searchOpen && (
+            <input className="find" type="search" autoFocus placeholder="英語・日本語で検索" aria-label="検索" value={query} onChange={(e) => setQuery(e.target.value)} />
+          )}
         </div>
-        <div className="seg">
-          <button aria-pressed={slash} onClick={() => setSlash(!slash)}>／区切り</button>
-        </div>
-        <input className="find" type="search" placeholder="英語・日本語で検索" aria-label="検索" value={query} onChange={(e) => setQuery(e.target.value)} />
       </div>
 
       <ol className="rows" ref={listRef}>
-        {visible.map(({ c, i }) => (
-          <li
-            key={i}
-            data-i={i}
-            className={`row${i === cur ? ' now' : ''}`}
-            tabIndex={0}
-            role="button"
-            aria-label={`${fmt(c.s)}から再生`}
-            onClick={(e) => onRowTap(i, e.target as HTMLElement)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                playFrom(i)
-              }
-            }}
-          >
-            <span className="ts">{fmt(c.s)}</span>
-            <div className="txt">
-              <div className="en">
-                <Chunks text={c.en} sep=" / " q={q} />
-              </div>
-              {c.ja && (
-                <div className={`ja${shown.has(i) ? ' shown' : ''}`}>
-                  <Chunks text={c.ja} sep="/" q={q} />
+        {visible.map(({ c, i }) => {
+          const inRange = range != null && i >= range.a && i <= range.b
+          const cls = ['row', i === cur ? 'now' : '', inRange ? 'in-range' : '', inRange && i === range!.a ? 'range-first' : '', inRange && i === range!.b ? 'range-last' : '', pendingA === i ? 'pending-a' : '']
+            .filter(Boolean)
+            .join(' ')
+          return (
+            <li key={i} data-i={i} className={cls}>
+              {inRange && i === range!.a && (
+                <div className="range-cap top">
+                  <span className="ab">A</span>
+                  <span>{repeat === 'range' ? `区間リピート中${loops > 0 ? ` ・ ${loops + 1}回目` : ''}` : '区間（リピートは「区間」を選ぶと有効）'}</span>
+                  <button className="range-clear" onClick={(e) => { e.stopPropagation(); clearRange() }}>解除</button>
                 </div>
               )}
-            </div>
-          </li>
-        ))}
+              {pendingA === i && (
+                <div className="range-cap top">
+                  <span className="ab">A</span>
+                  <span>終点にしたい行を長押し</span>
+                  <button className="range-clear" onClick={(e) => { e.stopPropagation(); clearRange() }}>取消</button>
+                </div>
+              )}
+              <div
+                className="row-body"
+                tabIndex={0}
+                role="button"
+                aria-label={`${fmt(c.s)}から再生。長押しで区間を設定`}
+                onClick={(e) => onRowTap(i, e.target as HTMLElement)}
+                onPointerDown={(e) => onPressStart(i, e)}
+                onPointerMove={onPressMove}
+                onPointerUp={onPressEnd}
+                onPointerCancel={onPressEnd}
+                onContextMenu={(e) => e.preventDefault()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    playFrom(i)
+                  }
+                }}
+              >
+                <span className="ts">{fmt(c.s)}</span>
+                <div className="txt">
+                  <div className="en">
+                    <Chunks text={c.en} sep=" / " q={q} />
+                  </div>
+                  {c.ja && (
+                    <div className={`ja${shown.has(i) ? ' shown' : ''}`}>
+                      <Chunks text={c.ja} sep="/" q={q} />
+                    </div>
+                  )}
+                </div>
+              </div>
+              {inRange && i === range!.b && (
+                <div className="range-cap bottom">
+                  <span className="ab">B</span>
+                  <span>
+                    {fmt(range!.s)} → {fmt(range!.e)} ・ {range!.b - range!.a + 1}行
+                  </span>
+                </div>
+              )}
+            </li>
+          )
+        })}
       </ol>
       {visible.length === 0 && <p className="empty-state">一致する字幕はありません。</p>}
 
       <div className="dock">
         <div className="dock-in">
-          <input
-            type="range"
-            min={0}
-            max={1000}
-            value={dur ? Math.round((time / dur) * 1000) : 0}
-            aria-label="再生位置"
-            onChange={(e) => {
-              const a = au.current
-              if (!a || !dur) return
-              a.currentTime = (Number(e.target.value) / 1000) * dur
-              if (loop) loopIdx.current = idxAt(a.currentTime)
-            }}
-          />
-          <div className="ctrl">
-            <button className="btn" aria-label="前の行" onClick={back}>⏮</button>
-            <button className="btn primary" onClick={togglePlay}>{playing ? '一時停止' : '再生'}</button>
-            <button className="btn" aria-label="次の行" onClick={() => playFrom(idxAt(au.current?.currentTime ?? 0) + 1)}>⏭</button>
-            <button className="btn" aria-pressed={loop} onClick={toggleLoop}>1行リピート</button>
-            <button className="btn" onClick={cycleRate}>{RATES[rateIdx][1]}</button>
-            <button className="btn" aria-pressed={follow} onClick={() => setFollow(!follow)}>自動スクロール</button>
-            <span className="time">
-              {fmt(time)} / {fmt(dur)}
-            </span>
+          <div className="seek">
+            {range && <div className="seek-range" style={{ left: pct(range.s), width: `calc(${pct(range.e)} - ${pct(range.s)})` }} />}
+            <input
+              type="range"
+              min={0}
+              max={1000}
+              value={dur ? Math.round((time / dur) * 1000) : 0}
+              aria-label="再生位置"
+              onChange={(e) => {
+                const m = media.current
+                if (!m || !dur) return
+                m.currentTime = (Number(e.target.value) / 1000) * dur
+                lineLoop.current = idxAt(m.currentTime)
+              }}
+            />
           </div>
-          {msg && <div className="msg">{msg}</div>}
+          <div className="times">
+            <span>{fmt(time)}</span>
+            <span>{fmt(dur)}</span>
+          </div>
+          <div className="transport">
+            <button className="round" aria-label="前の行" onClick={back}>{Icon.prev}</button>
+            <button className="round big" aria-label={playing ? '一時停止' : '再生'} onClick={togglePlay}>{playing ? Icon.pause : Icon.play}</button>
+            <button className="round" aria-label="次の行" onClick={() => playFrom(idxAt(media.current?.currentTime ?? 0) + 1)}>{Icon.next}</button>
+          </div>
+          <div className="dock-row">
+            <div className="seg repeat" role="group" aria-label="リピート">
+              {REPEATS.map(([r, label]) => (
+                <button key={r} aria-pressed={repeat === r} className={r === 'range' ? 'range-btn' : ''} onClick={() => chooseRepeat(r)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button className="btn rate" onClick={cycleRate}>{RATES[rateIdx][1]}</button>
+          </div>
+          <p className="hint">{msg || '行を長押しで A（始点）→ もう一度長押しで B（終点）'}</p>
         </div>
       </div>
 
-      <audio
-        ref={au}
-        src={src}
-        preload="auto"
-        onTimeUpdate={onTime}
-        onPlay={() => setPlaying(true)}
-        onPause={() => {
-          setPlaying(false)
-          if (au.current) db.items.update(id, { lastPos: au.current.currentTime }).catch(() => {})
-        }}
-        onLoadedMetadata={(e) => {
-          const d = e.currentTarget.duration
-          if (isFinite(d)) setDur(d)
-        }}
-        onError={() => showMsg('音声ファイルを読み込めませんでした。')}
-      />
+      {!video && <audio ref={(el) => { media.current = el }} {...mediaProps} />}
     </div>
   )
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build a .chunk file (title + English/Japanese cues + audio) for Chunk Reader.
 
-usage: make_chunk.py --title T --srt bilingual.srt --audio in.m4a [--source URL] -o out.chunk
+usage: make_chunk.py --title T --srt bilingual.srt --audio in.m4a [--source URL] [--video] -o out.chunk
 The audio is re-encoded to 64 kbps mono AAC with ffmpeg to keep files small.
+With --video the input keeps its picture, re-encoded to 360p H.264 (the reader then shows it).
 """
 import argparse, json, re, struct, subprocess, tempfile, os
 
@@ -26,19 +27,24 @@ def parse_srt(text):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--title", required=True); ap.add_argument("--srt", required=True)
-    ap.add_argument("--audio", required=True); ap.add_argument("--source"); ap.add_argument("-o", "--out", required=True)
+    ap.add_argument("--audio", required=True); ap.add_argument("--source"); ap.add_argument("--video", action="store_true"); ap.add_argument("-o", "--out", required=True)
     a = ap.parse_args()
     cues = parse_srt(open(a.srt, encoding="utf-8").read())
     with tempfile.TemporaryDirectory() as d:
-        enc = os.path.join(d, "a.m4a")
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", a.audio, "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", enc], check=True)
+        if a.video:
+            enc = os.path.join(d, "v.mp4")
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", a.audio, "-vf", "scale=-2:'min(360,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-ac", "1", "-b:a", "64k", "-movflags", "+faststart", enc], check=True)
+        else:
+            enc = os.path.join(d, "a.m4a")
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", a.audio, "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", enc], check=True)
         audio = open(enc, "rb").read()
-    meta = {"title": a.title, "audioType": "audio/mp4", "cues": cues}
+    meta = {"title": a.title, "audioType": "video/mp4" if a.video else "audio/mp4", "cues": cues}
     if a.source: meta["source"] = a.source
     head = json.dumps(meta, ensure_ascii=False).encode()
     with open(a.out, "wb") as f:
         f.write(b"CHNK1\n"); f.write(struct.pack(">I", len(head))); f.write(head); f.write(audio)
-    print(f"{a.out}: {len(cues)} cues, {len(audio)/1e6:.1f} MB audio")
+    print(f"{a.out}: {len(cues)} cues, {len(audio)/1e6:.1f} MB {'video' if a.video else 'audio'}")
 
 if __name__ == "__main__":
     main()
