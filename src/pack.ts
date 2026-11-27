@@ -23,11 +23,14 @@ export async function readPack(file: File): Promise<Pack> {
   const meta = JSON.parse(new TextDecoder().decode(await file.slice(start, start + n).arrayBuffer()))
   if (!Array.isArray(meta.cues) || meta.cues.length === 0) throw new Error('no cues')
   const audioType: string = meta.audioType || 'audio/mp4'
+  // Copy the media bytes out of the picked file. A Blob that is only a slice of the
+  // picked File can stop playing on iOS once the picker's temporary file is gone.
+  const bytes = await file.slice(start + n).arrayBuffer()
   return {
     title: String(meta.title || file.name.replace(/\.chunk$/i, '')),
     source: typeof meta.source === 'string' ? meta.source : undefined,
     audioType,
     cues: meta.cues.map((c: Cue) => ({ s: +c.s, e: +c.e, en: String(c.en), ja: String(c.ja ?? '') })),
-    audio: new Blob([file.slice(start + n)], { type: audioType }),
+    audio: new Blob([bytes], { type: audioType }),
   }
 }

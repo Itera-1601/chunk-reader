@@ -135,6 +135,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const lineLoop = useRef(-1)
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
+  const retried = useRef(false)
   const press = useRef<{ timer: number; x: number; y: number; fired: boolean } | null>(null)
 
   useEffect(() => {
@@ -413,7 +414,26 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       if (isFinite(d)) setDur(d)
       e.currentTarget.loop = repeat === 'all'
     },
-    onError: () => showMsg('ファイルを読み込めませんでした。'),
+    onError: () => {
+      // First failure: rebuild the media from its stored bytes with an alternative type and try again.
+      if (retried.current || !item) {
+        showMsg('音声を読み込めませんでした。この動画を削除して、もう一度取り込んでください。')
+        return
+      }
+      retried.current = true
+      const alt = video ? 'video/mp4' : item.audio.type === 'audio/mp4' ? 'audio/x-m4a' : item.audio.type || 'audio/mp4'
+      item.audio
+        .arrayBuffer()
+        .then((buf) => {
+          if (buf.byteLength === 0) throw new Error('empty')
+          const url = URL.createObjectURL(new Blob([buf], { type: alt }))
+          setSrc((old) => {
+            if (old) URL.revokeObjectURL(old)
+            return url
+          })
+        })
+        .catch(() => showMsg('音声データが壊れています。この動画を削除して、もう一度取り込んでください。'))
+    },
   }
 
   const pendingA = rangeA != null && rangeB == null ? rangeA : null
