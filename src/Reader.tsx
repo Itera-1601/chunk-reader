@@ -142,7 +142,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const eachDone = useRef(-1)
   // A seek we just made. iOS can report the pre-seek time once more after a seek;
   // those stale reports are ignored until the position actually lands near the target.
-  const pendingSeek = useRef<{ to: number; until: number } | null>(null)
+  const pendingSeek = useRef<{ to: number; from: number; until: number } | null>(null)
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
   const retried = useRef(false)
@@ -172,7 +172,19 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   useEffect(() => store('eachN', eachN), [eachN])
   useEffect(() => store('smallVideo', smallVideo), [smallVideo])
 
-  const cues = item?.cues ?? []
+  // YouTube auto-captions overlap: a line is still on screen when the next one starts.
+  // For playback a line ends where the next one begins, so repeats and highlighting
+  // follow one line at a time.
+  const cues = useMemo(() => {
+    const src = [...(item?.cues ?? [])].sort((x, y) => x.s - y.s)
+    return src.map((c, i) => {
+      const next = src[i + 1]
+      let e = c.e
+      if (next && next.s > c.s && next.s < e) e = next.s
+      if (e <= c.s) e = next && next.s > c.s ? next.s : c.s + 1
+      return { ...c, e }
+    })
+  }, [item])
   const video = item ? isVideo(item) : false
 
   // A complete range, ordered start → end.
@@ -208,7 +220,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const seekTo = (t: number) => {
     const m = media.current
     if (!m) return
-    pendingSeek.current = { to: t, until: performance.now() + 1500 }
+    pendingSeek.current = { to: t, from: m.currentTime, until: performance.now() + 1500 }
     const go = () => {
       try {
         m.currentTime = t
@@ -267,7 +279,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const loopTo = (t: number) => {
     const m = media.current
     if (!m) return
-    pendingSeek.current = { to: t, until: performance.now() + 1500 }
+    pendingSeek.current = { to: t, from: m.currentTime, until: performance.now() + 1500 }
     m.currentTime = t
   }
 
@@ -280,7 +292,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const ps = pendingSeek.current
     if (ps) {
       if (m.seeking) return
-      if (Math.abs(t - ps.to) < 0.75 || performance.now() > ps.until) pendingSeek.current = null
+      // Landed once the reported time is nearer the target than the position we left
+      // (a stale report repeats the old position, however short the line is).
+      const landed = Math.abs(t - ps.to) + 0.02 < Math.abs(t - ps.from)
+      if (landed || performance.now() > ps.until) pendingSeek.current = null
       else return
     }
     if (repeat === 'line' && lineLoop.current >= 0 && cues[lineLoop.current] && t >= cues[lineLoop.current].e - END_EPS) {
