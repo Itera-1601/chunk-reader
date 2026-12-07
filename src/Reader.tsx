@@ -3,7 +3,7 @@ import { db, isVideo, type Item } from './db'
 import { fmt } from './srt'
 
 type Mode = 'show' | 'hide' | 'off'
-type Repeat = 'off' | 'line' | 'range' | 'all'
+type Repeat = 'off' | 'line' | 'each' | 'range' | 'all'
 
 const RATES: [number, string][] = [
   [1, '1.0×'],
@@ -14,10 +14,12 @@ const RATES: [number, string][] = [
 const REPEATS: [Repeat, string][] = [
   ['off', 'オフ'],
   ['line', '1行'],
+  ['each', '文ごと'],
   ['range', '区間'],
   ['all', '全体'],
 ]
 const LONG_PRESS_MS = 450
+const EACH_COUNTS = [2, 3, 5]
 
 function load<T>(key: string, fallback: T): T {
   try {
@@ -130,9 +132,14 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const [rangeA, setRangeA] = useState<number | null>(null)
   const [rangeB, setRangeB] = useState<number | null>(null)
   const [loops, setLoops] = useState(0)
+  const [eachN, setEachN] = useState<number>(() => load('eachN', 3))
+  const [eachShown, setEachShown] = useState(1)
 
   const media = useRef<HTMLMediaElement | null>(null)
   const lineLoop = useRef(-1)
+  // "Each sentence N times": which repetition of the current line is playing, and whether it is finished.
+  const eachCount = useRef(1)
+  const eachDone = useRef(-1)
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
   const retried = useRef(false)
@@ -159,6 +166,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   useEffect(() => store('slash', slash), [slash])
   useEffect(() => store('follow', follow), [follow])
   useEffect(() => store('repeat', repeat), [repeat])
+  useEffect(() => store('eachN', eachN), [eachN])
   useEffect(() => store('smallVideo', smallVideo), [smallVideo])
 
   const cues = item?.cues ?? []
@@ -214,6 +222,9 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       if (!m || cues.length === 0) return
       i = Math.max(0, Math.min(cues.length - 1, i))
       lineLoop.current = i
+      eachCount.current = 1
+      eachDone.current = -1
+      setEachShown(1)
       const t = cues[i].s
       setCur(i)
       seekTo(t)
@@ -255,6 +266,20 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       m.currentTime = cues[lineLoop.current].s
       return
     }
+    if (repeat === 'each' && !m.paused) {
+      const li = lineLoop.current
+      const c = cues[li]
+      if (c && eachDone.current !== li && t >= c.e) {
+        if (eachCount.current < eachN) {
+          eachCount.current += 1
+          setEachShown(eachCount.current)
+          m.currentTime = c.s
+          return
+        }
+        // Played N times: let it run on into the next line.
+        eachDone.current = li
+      }
+    }
     if (repeat === 'range' && range && !m.paused && t >= range.e) {
       m.currentTime = range.s
       setLoops((n) => n + 1)
@@ -265,6 +290,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     if (i !== cur) {
       setCur(i)
       if (repeat !== 'line') lineLoop.current = i
+      if (i !== eachDone.current) {
+        eachCount.current = 1
+        setEachShown(1)
+      }
     }
     if (Math.abs(t - lastSaved.current) > 5) {
       lastSaved.current = t
@@ -361,7 +390,12 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     setRepeat(r)
     setLoops(0)
     const m = media.current
-    if (r === 'line') lineLoop.current = Math.max(0, idxAt(m?.currentTime ?? 0))
+    if (r === 'line' || r === 'each') lineLoop.current = Math.max(0, idxAt(m?.currentTime ?? 0))
+    if (r === 'each') {
+      eachCount.current = 1
+      eachDone.current = -1
+      setEachShown(1)
+    }
     if (r === 'range' && !range) showMsg('行を長押しして、区間の始点（A）を決めてください。')
   }
   const cycleRate = () => {
@@ -612,7 +646,24 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
             </div>
             <button className="btn rate" onClick={cycleRate}>{RATES[rateIdx][1]}</button>
           </div>
-          <p className="hint">{msg || '行を長押しで A（始点）→ もう一度長押しで B（終点）'}</p>
+          {repeat === 'each' && (
+            <div className="each-row">
+              <span>1文を</span>
+              <div className="seg each-n" role="group" aria-label="繰り返す回数">
+                {EACH_COUNTS.map((n) => (
+                  <button key={n} aria-pressed={eachN === n} onClick={() => setEachN(n)}>
+                    {n}回
+                  </button>
+                ))}
+              </div>
+              <span className="each-progress" aria-live="polite">
+                {eachShown}/{eachN}回目
+              </span>
+            </div>
+          )}
+          <p className="hint">
+            {msg || (repeat === 'each' ? `各文を${eachN}回ずつ再生してから、次の文に進みます` : '行を長押しで A（始点）→ もう一度長押しで B（終点）')}
+          </p>
         </div>
       </div>
 
