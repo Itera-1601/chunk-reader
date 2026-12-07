@@ -65,7 +65,7 @@ export default function Library({ onOpen }: { onOpen: (id: number) => void }) {
         </ul>
       )}
 
-      <footer className="lib-foot">{usage}</footer>
+      <footer className="lib-foot">{usage}{usage ? ' ・ ' : ''}バージョン {__APP_VERSION__}</footer>
       {importing && <ImportSheet onClose={() => setImporting(false)} onDone={(id) => { setImporting(false); if (id != null) onOpen(id) }} />}
     </div>
   )

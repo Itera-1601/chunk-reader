@@ -4,9 +4,11 @@ import { VitePWA } from 'vite-plugin-pwa'
 
 // GitHub Pages serves the app under /<repo>/, so the base path comes from the build environment.
 const base = process.env.BASE_PATH || '/'
+const version = (process.env.GITHUB_SHA || 'dev').slice(0, 7)
 
 export default defineConfig({
   base,
+  define: { __APP_VERSION__: JSON.stringify(version) },
   plugins: [
     react(),
     VitePWA({

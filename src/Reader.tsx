@@ -553,6 +553,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
                   <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
                   再生中の行に自動スクロール
                 </label>
+                <div className="menu-row menu-version">バージョン {__APP_VERSION__}</div>
                 {item.source && (
                   <a className="menu-row" href={item.source} target="_blank" rel="noopener noreferrer">YouTubeで見る</a>
                 )}
