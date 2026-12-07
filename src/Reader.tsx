@@ -140,6 +140,9 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   // "Each sentence N times": which repetition of the current line is playing, and whether it is finished.
   const eachCount = useRef(1)
   const eachDone = useRef(-1)
+  // A seek we just made. iOS can report the pre-seek time once more after a seek;
+  // those stale reports are ignored until the position actually lands near the target.
+  const pendingSeek = useRef<{ to: number; until: number } | null>(null)
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
   const retried = useRef(false)
@@ -205,6 +208,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const seekTo = (t: number) => {
     const m = media.current
     if (!m) return
+    pendingSeek.current = { to: t, until: performance.now() + 1500 }
     const go = () => {
       try {
         m.currentTime = t
@@ -259,29 +263,46 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     if (media.current) media.current.loop = repeat === 'all'
   }, [repeat, src])
 
+  // Jump back inside the media for a repeat, remembering the target so stale reports are skipped.
+  const loopTo = (t: number) => {
+    const m = media.current
+    if (!m) return
+    pendingSeek.current = { to: t, until: performance.now() + 1500 }
+    m.currentTime = t
+  }
+
+  // A line "ends" slightly before its end time, so the check runs before idxAt() moves on to the next line.
+  const END_EPS = 0.08
+
   const onTime = () => {
     const m = media.current!
     const t = m.currentTime
-    if (repeat === 'line' && lineLoop.current >= 0 && cues[lineLoop.current] && t >= cues[lineLoop.current].e) {
-      m.currentTime = cues[lineLoop.current].s
+    const ps = pendingSeek.current
+    if (ps) {
+      if (m.seeking) return
+      if (Math.abs(t - ps.to) < 0.75 || performance.now() > ps.until) pendingSeek.current = null
+      else return
+    }
+    if (repeat === 'line' && lineLoop.current >= 0 && cues[lineLoop.current] && t >= cues[lineLoop.current].e - END_EPS) {
+      loopTo(cues[lineLoop.current].s)
       return
     }
     if (repeat === 'each' && !m.paused) {
       const li = lineLoop.current
       const c = cues[li]
-      if (c && eachDone.current !== li && t >= c.e) {
+      if (c && eachDone.current !== li && t >= c.e - END_EPS) {
         if (eachCount.current < eachN) {
           eachCount.current += 1
           setEachShown(eachCount.current)
-          m.currentTime = c.s
+          loopTo(c.s)
           return
         }
         // Played N times: let it run on into the next line.
         eachDone.current = li
       }
     }
-    if (repeat === 'range' && range && !m.paused && t >= range.e) {
-      m.currentTime = range.s
+    if (repeat === 'range' && range && !m.paused && t >= range.e - END_EPS) {
+      loopTo(range.s)
       setLoops((n) => n + 1)
       return
     }
@@ -291,6 +312,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       setCur(i)
       if (repeat !== 'line') lineLoop.current = i
       if (i !== eachDone.current) {
+        eachDone.current = -1
         eachCount.current = 1
         setEachShown(1)
       }
