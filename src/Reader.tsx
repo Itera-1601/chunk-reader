@@ -146,6 +146,19 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
   const retried = useRef(false)
+  // Playback log for diagnosing iOS audio issues: media events with time, state and rate.
+  const logLines = useRef<string[]>([])
+  const resumeAt = useRef<{ t: number; play: boolean } | null>(null)
+  const [logOpen, setLogOpen] = useState(false)
+  const [, forceLog] = useState(0)
+  const log = (ev: string) => {
+    const m = media.current
+    const d = new Date()
+    const clock = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`
+    const st = m ? ` t=${m.currentTime.toFixed(2)} rs=${m.readyState} ns=${m.networkState} paused=${m.paused ? 1 : 0} rate=${m.playbackRate} vol=${m.volume}${m.muted ? ' MUTED' : ''}` : ''
+    logLines.current.push(`${clock} ${ev}${st}`)
+    if (logLines.current.length > 400) logLines.current.splice(0, logLines.current.length - 400)
+  }
   const press = useRef<{ timer: number; x: number; y: number; fired: boolean } | null>(null)
 
   useEffect(() => {
@@ -237,6 +250,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       const m = media.current
       if (!m || cues.length === 0) return
       i = Math.max(0, Math.min(cues.length - 1, i))
+      log(`tap line ${i}`)
       lineLoop.current = i
       eachCount.current = 1
       eachDone.current = -1
@@ -270,6 +284,28 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     else m.addEventListener('loadedmetadata', restore, { once: true })
   }, [src]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    const onVis = () => log(`app ${document.visibilityState}`)
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Reload the media from the stored bytes and carry on at the same position.
+  // On iOS this restarts the audio output when the clock runs on but no sound comes out.
+  const reloadMedia = () => {
+    const m = media.current
+    if (!m || !item) return
+    resumeAt.current = { t: m.currentTime, play: !m.paused }
+    log('reload media')
+    const url = URL.createObjectURL(item.audio)
+    setSrc((old) => {
+      if (old) URL.revokeObjectURL(old)
+      return url
+    })
+    setLogOpen(false)
+    setMenuOpen(false)
+  }
+
   // Whole-track repeat uses the element's own loop flag.
   useEffect(() => {
     if (media.current) media.current.loop = repeat === 'all'
@@ -280,6 +316,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const m = media.current
     if (!m) return
     pendingSeek.current = { to: t, from: m.currentTime, until: performance.now() + 1500 }
+    log(`loop→${t.toFixed(2)} (${repeat})`)
     m.currentTime = t
   }
 
@@ -475,17 +512,46 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     src,
     preload: 'auto' as const,
     onTimeUpdate: onTime,
-    onPlay: () => setPlaying(true),
+    onPlay: () => {
+      log('play')
+      setPlaying(true)
+    },
+    onPlaying: () => log('playing'),
+    onWaiting: () => log('waiting'),
+    onStalled: () => log('stalled'),
+    onSuspend: () => log('suspend'),
+    onSeeking: () => log('seeking'),
+    onSeeked: () => log('seeked'),
+    onRateChange: () => log('ratechange'),
+    onVolumeChange: () => log('volumechange'),
+    onEmptied: () => log('emptied'),
+    onAbort: () => log('abort'),
+    onEnded: () => log('ended'),
     onPause: () => {
+      log('pause')
       setPlaying(false)
       if (media.current) db.items.update(id, { lastPos: media.current.currentTime }).catch(() => {})
     },
     onLoadedMetadata: (e: React.SyntheticEvent<HTMLMediaElement>) => {
-      const d = e.currentTarget.duration
+      const el = e.currentTarget
+      const d = el.duration
+      log('loadedmetadata')
       if (isFinite(d)) setDur(d)
-      e.currentTarget.loop = repeat === 'all'
+      el.loop = repeat === 'all'
+      el.playbackRate = RATES[rateIdx][0]
+      const r = resumeAt.current
+      if (r) {
+        resumeAt.current = null
+        try {
+          el.currentTime = r.t
+        } catch {
+          /* ignore */
+        }
+        if (r.play) el.play().catch(() => showMsg('読み込み直しました。再生ボタンを押してください。'))
+      }
     },
     onError: () => {
+      log(`error code=${media.current?.error?.code ?? '?'}`)
       // First failure: rebuild the media from its stored bytes with an alternative type and try again.
       if (retried.current || !item) {
         showMsg('音声を読み込めませんでした。この動画を削除して、もう一度取り込んでください。')
@@ -568,6 +634,8 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
                   <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
                   再生中の行に自動スクロール
                 </label>
+                <button className="menu-row menu-btn" onClick={reloadMedia}>音が出ないときに読み込み直す</button>
+                <button className="menu-row menu-btn" onClick={() => { setLogOpen(true); setMenuOpen(false); forceLog((n) => n + 1) }}>再生ログを見る</button>
                 <div className="menu-row menu-version">バージョン {__APP_VERSION__}</div>
                 {item.source && (
                   <a className="menu-row" href={item.source} target="_blank" rel="noopener noreferrer">YouTubeで見る</a>
@@ -704,6 +772,34 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
           </p>
         </div>
       </div>
+
+      {logOpen && (
+        <div className="sheet-backdrop" onClick={() => setLogOpen(false)}>
+          <div className="sheet log-sheet" role="dialog" aria-modal="true" aria-labelledby="log-title" onClick={(e) => e.stopPropagation()}>
+            <h2 id="log-title">再生ログ</h2>
+            <p className="log-help">音が止まったら、このログをコピーしてClaudeに送ってください。</p>
+            <textarea id="log-text" className="log-text" readOnly value={`version ${__APP_VERSION__}\n${navigator.userAgent}\n${logLines.current.join('\n')}`} />
+            <div className="sheet-actions">
+              <button className="btn" onClick={reloadMedia}>音声を読み込み直す</button>
+              <button
+                className="btn primary"
+                onClick={() => {
+                  const text = (document.getElementById('log-text') as HTMLTextAreaElement).value
+                  navigator.clipboard
+                    ?.writeText(text)
+                    .then(() => showMsg('ログをコピーしました。'))
+                    .catch(() => {
+                      const ta = document.getElementById('log-text') as HTMLTextAreaElement
+                      ta.select()
+                    })
+                }}
+              >
+                コピー
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {!video && <audio ref={(el) => { media.current = el }} {...mediaProps} />}
     </div>
