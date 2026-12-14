@@ -129,6 +129,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const [dur, setDur] = useState(0)
   const [rateIdx, setRateIdx] = useState(0)
   const [msg, setMsg] = useState('')
+  const [needsTap, setNeedsTap] = useState(false)
   const [rangeA, setRangeA] = useState<number | null>(null)
   const [rangeB, setRangeB] = useState<number | null>(null)
   const [loops, setLoops] = useState(0)
@@ -284,10 +285,42 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     else m.addEventListener('loadedmetadata', restore, { once: true })
   }, [src]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // iOS home-screen apps can lose audio output when the app goes to the background:
+  // the clock keeps running but nothing is heard, even after coming back.
+  // When the app returns while playing, restart the output at the same position.
+  const kickAudio = (why: string) => {
+    const m = media.current
+    if (!m || m.paused) return
+    const t = m.currentTime
+    log(`kick audio (${why})`)
+    m.pause()
+    try {
+      m.currentTime = t
+    } catch {
+      /* ignore */
+    }
+    const p = m.play()
+    p?.then(() => setNeedsTap(false)).catch(() => {
+      log('kick: play() refused')
+      setNeedsTap(true)
+    })
+  }
+
   useEffect(() => {
-    const onVis = () => log(`app ${document.visibilityState}`)
+    const onVis = () => {
+      log(`app ${document.visibilityState}`)
+      if (document.visibilityState === 'visible') kickAudio('back to foreground')
+    }
+    const onPageShow = () => log('pageshow')
+    const onPageHide = () => log('pagehide')
     document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
+    window.addEventListener('pageshow', onPageShow)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('pageshow', onPageShow)
+      window.removeEventListener('pagehide', onPageHide)
+    }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reload the media from the stored bytes and carry on at the same position.
@@ -766,6 +799,21 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
                 {eachShown}/{eachN}回目
               </span>
             </div>
+          )}
+          {needsTap && (
+            <button
+              className="btn primary resume-btn"
+              onClick={() => {
+                const m = media.current
+                if (!m) return
+                log('resume tap')
+                m.play()
+                  .then(() => setNeedsTap(false))
+                  .catch(() => reloadMedia())
+              }}
+            >
+              タップで音声を再開
+            </button>
           )}
           <p className="hint">
             {msg || (repeat === 'each' ? `各文を${eachN}回ずつ再生してから、次の文に進みます` : '行を長押しで A（始点）→ もう一度長押しで B（終点）')}

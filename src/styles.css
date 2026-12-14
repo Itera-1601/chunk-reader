@@ -224,6 +224,7 @@ mark { background: var(--accent-soft); color: inherit; border-radius: 3px; }
 .seg.each-n button { padding: 6px 12px; }
 .each-progress { margin-left: auto; font: 600 13px var(--f-mono); color: var(--accent); font-variant-numeric: tabular-nums; }
 .seg.repeat button { font-size: 12px; }
+.resume-btn { width: 100%; min-height: 44px; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); text-align: center; min-height: 1.5em; }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
