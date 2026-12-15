@@ -258,6 +258,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       setEachShown(1)
       const t = cues[i].s
       setCur(i)
+      if (needsFresh.current) {
+        freshPlayAt(t)
+        return
+      }
       seekTo(t)
       // play() must be called inside the tap for iOS to allow sound.
       const p = m.play()
@@ -288,28 +292,49 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   // iOS home-screen apps can lose audio output when the app goes to the background:
   // the clock keeps running but nothing is heard, even after coming back.
   // When the app returns while playing, restart the output at the same position.
-  const kickAudio = (why: string) => {
+  // Playback carries on in the background (screen off / other apps), as before.
+  // iOS can lose the audio output around that: the clock runs on with no sound, and any
+  // restart that is not a direct tap gets refused. So when the app comes back while
+  // playing, offer a tap that reloads the media and continues at the same position.
+  const playingWhenHidden = useRef(false)
+  const needsFresh = useRef(false)
+  const extraUrls = useRef<string[]>([])
+  useEffect(() => () => extraUrls.current.forEach((u) => URL.revokeObjectURL(u)), [])
+
+  /** Call only from a tap: reload the media from its stored bytes and play from t. */
+  const freshPlayAt = (t: number) => {
     const m = media.current
-    if (!m || m.paused) return
-    const t = m.currentTime
-    log(`kick audio (${why})`)
-    m.pause()
-    try {
-      m.currentTime = t
-    } catch {
-      /* ignore */
-    }
+    if (!m || !item) return
+    log(`fresh play at ${t.toFixed(2)}`)
+    const url = URL.createObjectURL(item.audio)
+    extraUrls.current.push(url)
+    resumeAt.current = { t, play: false }
+    m.src = url
+    // play() inside the same tap keeps iOS's permission; the seek happens once metadata arrives.
     const p = m.play()
+    needsFresh.current = false
     p?.then(() => setNeedsTap(false)).catch(() => {
-      log('kick: play() refused')
-      setNeedsTap(true)
+      needsFresh.current = true
+      log('fresh play: play() refused')
+      showMsg('再生できませんでした。アプリを一度終了して開き直してください。')
     })
   }
 
   useEffect(() => {
     const onVis = () => {
+      const m = media.current
       log(`app ${document.visibilityState}`)
-      if (document.visibilityState === 'visible') kickAudio('back to foreground')
+      if (document.visibilityState === 'hidden') {
+        playingWhenHidden.current = !!m && !m.paused
+      } else if (playingWhenHidden.current) {
+        playingWhenHidden.current = false
+        if (m && !m.paused) {
+          setNeedsTap(true)
+          // If the sound is fine the offer just goes away again.
+          window.setTimeout(() => setNeedsTap(false), 20000)
+        }
+        else needsFresh.current = true
+      }
     }
     const onPageShow = () => log('pageshow')
     const onPageHide = () => log('pagehide')
@@ -328,15 +353,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const reloadMedia = () => {
     const m = media.current
     if (!m || !item) return
-    resumeAt.current = { t: m.currentTime, play: !m.paused }
     log('reload media')
-    const url = URL.createObjectURL(item.audio)
-    setSrc((old) => {
-      if (old) URL.revokeObjectURL(old)
-      return url
-    })
     setLogOpen(false)
     setMenuOpen(false)
+    freshPlayAt(m.currentTime)
   }
 
   // Whole-track repeat uses the element's own loop flag.
@@ -514,6 +534,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const m = media.current
     if (!m) return
     if (m.paused) {
+      if (needsFresh.current) return freshPlayAt(m.currentTime)
       if (repeat === 'range' && range && (m.currentTime < range.s || m.currentTime >= range.e)) playFrom(range.a)
       else if (cur < 0) playFrom(0)
       else m.play().catch(() => showMsg('再生できませんでした。'))
@@ -807,12 +828,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
                 const m = media.current
                 if (!m) return
                 log('resume tap')
-                m.play()
-                  .then(() => setNeedsTap(false))
-                  .catch(() => reloadMedia())
+                freshPlayAt(m.currentTime)
               }}
             >
-              タップで音声を再開
+              音が出ないときはタップ（続きから再生）
             </button>
           )}
           <p className="hint">
