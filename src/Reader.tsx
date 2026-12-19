@@ -299,6 +299,9 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const playingWhenHidden = useRef(false)
   const needsFresh = useRef(false)
   const lastBeat = useRef(-10)
+  // When we (or the user) pause on purpose; any other pause comes from iOS (an interruption).
+  const ownPauseAt = useRef(0)
+  const lastSessionChange = useRef(0)
   const extraUrls = useRef<string[]>([])
   useEffect(() => () => extraUrls.current.forEach((u) => URL.revokeObjectURL(u)), [])
 
@@ -310,6 +313,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const url = URL.createObjectURL(item.audio)
     extraUrls.current.push(url)
     resumeAt.current = { t, play: false }
+    ownPauseAt.current = performance.now()
     m.src = url
     // play() inside the same tap keeps iOS's permission; the seek happens once metadata arrives.
     const p = m.play()
@@ -340,6 +344,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     let wasInterrupted = false
     const onState = () => {
       const m = media.current
+      lastSessionChange.current = performance.now()
       log(`audioSession state=${as.state}`)
       if (as.state === 'interrupted') wasInterrupted = true
       else if (wasInterrupted) {
@@ -485,7 +490,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     try {
       ms.metadata = new MediaMetadata({ title: item.title, artist: 'Chunk Reader' })
       ms.setActionHandler('play', () => media.current?.play())
-      ms.setActionHandler('pause', () => media.current?.pause())
+      ms.setActionHandler('pause', () => {
+        ownPauseAt.current = performance.now()
+        media.current?.pause()
+      })
       ms.setActionHandler('previoustrack', () => playFrom(idxAt(media.current?.currentTime ?? 0) - 1))
       ms.setActionHandler('nexttrack', () => playFrom(idxAt(media.current?.currentTime ?? 0) + 1))
     } catch {
@@ -578,7 +586,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       if (repeat === 'range' && range && (m.currentTime < range.s || m.currentTime >= range.e)) playFrom(range.a)
       else if (cur < 0) playFrom(0)
       else m.play().catch(() => showMsg('再生できませんでした。'))
-    } else m.pause()
+    } else {
+      ownPauseAt.current = performance.now()
+      m.pause()
+    }
   }
   const back = () => {
     const m = media.current
@@ -622,7 +633,16 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     onAbort: () => log('abort'),
     onEnded: () => log('ended'),
     onPause: () => {
-      log('pause')
+      const m = media.current
+      const own = performance.now() - ownPauseAt.current < 1500
+      const ended = !!m && (m.ended || (isFinite(m.duration) && m.currentTime >= m.duration - 0.3))
+      log(own ? 'pause' : 'pause (by iOS)')
+      if (!own && !ended) {
+        // iOS stopped us (navigation prompt, call, Siri, another app's audio...).
+        // Its audio output may be broken now, so the next play reloads the media.
+        needsFresh.current = true
+        showMsg('iPhoneの割り込みで一時停止しました。再生ボタンで続きから再生できます。')
+      }
       setPlaying(false)
       if (media.current) db.items.update(id, { lastPos: media.current.currentTime }).catch(() => {})
     },
