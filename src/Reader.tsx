@@ -298,6 +298,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   // playing, offer a tap that reloads the media and continues at the same position.
   const playingWhenHidden = useRef(false)
   const needsFresh = useRef(false)
+  const lastBeat = useRef(-10)
   const extraUrls = useRef<string[]>([])
   useEffect(() => () => extraUrls.current.forEach((u) => URL.revokeObjectURL(u)), [])
 
@@ -319,6 +320,39 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       showMsg('再生できませんでした。アプリを一度終了して開き直してください。')
     })
   }
+
+  // Safari's Audio Session API: mark this as media playback, and watch for interruptions.
+  // After an interruption iOS can leave the media clock running with no sound and no event
+  // on the element; a restart then has to come from a tap.
+  useEffect(() => {
+    type AudioSessionLike = { type: string; state?: string; addEventListener?: (t: string, f: () => void) => void; removeEventListener?: (t: string, f: () => void) => void }
+    const as = (navigator as unknown as { audioSession?: AudioSessionLike }).audioSession
+    if (!as) {
+      log('audioSession: not supported')
+      return
+    }
+    try {
+      as.type = 'playback'
+    } catch {
+      /* ignore */
+    }
+    log(`audioSession type=${as.type} state=${as.state ?? '?'}`)
+    let wasInterrupted = false
+    const onState = () => {
+      const m = media.current
+      log(`audioSession state=${as.state}`)
+      if (as.state === 'interrupted') wasInterrupted = true
+      else if (wasInterrupted) {
+        wasInterrupted = false
+        if (m && !m.paused) {
+          setNeedsTap(true)
+          window.setTimeout(() => setNeedsTap(false), 30000)
+        } else needsFresh.current = true
+      }
+    }
+    as.addEventListener?.('statechange', onState)
+    return () => as.removeEventListener?.('statechange', onState)
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onVis = () => {
@@ -379,6 +413,12 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const onTime = () => {
     const m = media.current!
     const t = m.currentTime
+    // While freshly loaded media waits to be moved to its position, its 0:00 is not real.
+    if (resumeAt.current) return
+    if (Math.abs(t - lastBeat.current) >= 5) {
+      lastBeat.current = t
+      log('tick')
+    }
     const ps = pendingSeek.current
     if (ps) {
       if (m.seeking) return
