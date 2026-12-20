@@ -147,6 +147,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
   const retried = useRef(false)
+  const memBlob = useRef<Blob | null>(null)
   // Playback log for diagnosing iOS audio issues: media events with time, state and rate.
   const logLines = useRef<string[]>([])
   const resumeAt = useRef<{ t: number; play: boolean } | null>(null)
@@ -164,17 +165,37 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
 
   useEffect(() => {
     let url = ''
-    db.items.get(id).then((it) => {
-      setItem(it ?? null)
-      if (it) {
-        url = URL.createObjectURL(it.audio)
-        setSrc(url)
-        if (it.duration) setDur(it.duration)
-        if (it.rangeA != null) setRangeA(it.rangeA)
-        if (it.rangeB != null) setRangeB(it.rangeB)
+    let cancelled = false
+    db.items.get(id).then(async (it) => {
+      if (cancelled) return
+      if (!it) {
+        setItem(null)
+        return
       }
+      // Copy the media into memory first. On iOS a Blob read from IndexedDB is backed by a
+      // file that can stop being readable after an interruption or a trip to the background:
+      // playback then goes silent while the clock runs, and a reload fails to read it.
+      // A Blob made from bytes in memory has no such file behind it.
+      let blob: Blob = it.audio
+      try {
+        const buf = await it.audio.arrayBuffer()
+        if (buf.byteLength === 0) throw new Error('empty')
+        blob = new Blob([buf], { type: it.audio.type || (isVideo(it) ? 'video/mp4' : 'audio/mp4') })
+        log(`media in memory ${(buf.byteLength / 1e6).toFixed(1)} MB`)
+      } catch {
+        log('media: could not copy into memory, playing from storage')
+      }
+      if (cancelled) return
+      memBlob.current = blob
+      setItem(it)
+      url = URL.createObjectURL(blob)
+      setSrc(url)
+      if (it.duration) setDur(it.duration)
+      if (it.rangeA != null) setRangeA(it.rangeA)
+      if (it.rangeB != null) setRangeB(it.rangeB)
     })
     return () => {
+      cancelled = true
       if (url) URL.revokeObjectURL(url)
     }
   }, [id])
@@ -310,7 +331,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const m = media.current
     if (!m || !item) return
     log(`fresh play at ${t.toFixed(2)}`)
-    const url = URL.createObjectURL(item.audio)
+    const url = URL.createObjectURL(memBlob.current ?? item.audio)
     extraUrls.current.push(url)
     resumeAt.current = { t, play: false }
     ownPauseAt.current = performance.now()
@@ -673,7 +694,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       }
       retried.current = true
       const alt = video ? 'video/mp4' : item.audio.type === 'audio/mp4' ? 'audio/x-m4a' : item.audio.type || 'audio/mp4'
-      item.audio
+      ;(memBlob.current ?? item.audio)
         .arrayBuffer()
         .then((buf) => {
           if (buf.byteLength === 0) throw new Error('empty')
@@ -683,7 +704,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
             return url
           })
         })
-        .catch(() => showMsg('音声データが壊れています。この動画を削除して、もう一度取り込んでください。'))
+        .catch(() => showMsg('音声を読み込めませんでした。アプリを一度終了して開き直してください。直らなければ、この動画を取り込み直してください。'))
     },
   }
 
