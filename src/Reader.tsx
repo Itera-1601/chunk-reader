@@ -3,7 +3,7 @@ import { db, isVideo, type Item } from './db'
 import { fmt } from './srt'
 
 type Mode = 'show' | 'hide' | 'off'
-type Repeat = 'off' | 'line' | 'each' | 'range' | 'all'
+type Repeat = 'off' | 'line' | 'each' | 'minute' | 'range' | 'all'
 
 const RATES: [number, string][] = [
   [1, '1.0×'],
@@ -15,11 +15,15 @@ const REPEATS: [Repeat, string][] = [
   ['off', 'オフ'],
   ['line', '1行'],
   ['each', '文ごと'],
+  ['minute', '1分'],
   ['range', '区間'],
   ['all', '全体'],
 ]
 const LONG_PRESS_MS = 450
 const EACH_COUNTS = [2, 3, 5]
+// A line counts as heard once this share of it has actually played.
+const HEARD_SHARE = 0.8
+const BLOCK_SEC = 60
 
 function load<T>(key: string, fallback: T): T {
   try {
@@ -148,6 +152,22 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const lastSaved = useRef(0)
   const retried = useRef(false)
   const memBlob = useRef<Blob | null>(null)
+  // Listening counts. Time is credited to a line only while it plays on normally
+  // (no seek, no loop jump), so skipped lines are never counted.
+  const prevT = useRef<number | null>(null)
+  const heardSec = useRef<Float32Array>(new Float32Array(0))
+  const marks = useRef<Uint8Array>(new Uint8Array(0))
+  const marked = useRef(0)
+  const watchCountRef = useRef(0)
+  const minuteCountsRef = useRef<number[]>([])
+  const minuteBlk = useRef(0)
+  const minuteSet = useRef<Set<number>>(new Set())
+  const minuteHeardSec = useRef<Float32Array>(new Float32Array(0))
+  const repeatRef = useRef<Repeat>('off')
+  const lastCountSave = useRef(0)
+  const [watchCount, setWatchCount] = useState(0)
+  const [watchPct, setWatchPct] = useState(0)
+  const [minuteShown, setMinuteShown] = useState({ blk: 0, count: 0, pct: 0 })
   // Playback log for diagnosing iOS audio issues: media events with time, state and rate.
   const logLines = useRef<string[]>([])
   const resumeAt = useRef<{ t: number; play: boolean } | null>(null)
@@ -204,6 +224,9 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   useEffect(() => store('slash', slash), [slash])
   useEffect(() => store('follow', follow), [follow])
   useEffect(() => store('repeat', repeat), [repeat])
+  useEffect(() => {
+    repeatRef.current = repeat
+  }, [repeat])
   useEffect(() => store('eachN', eachN), [eachN])
   useEffect(() => store('smallVideo', smallVideo), [smallVideo])
 
@@ -217,10 +240,50 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       let e = c.e
       if (next && next.s > c.s && next.s < e) e = next.s
       if (e <= c.s) e = next && next.s > c.s ? next.s : c.s + 1
+      // A line cannot run past the end of the media (captions often do), or it could
+      // never be heard to its end, nor looped.
+      if (dur > 0 && e > dur && c.s < dur - 0.2) e = dur
       return { ...c, e }
     })
-  }, [item])
+  }, [item, dur])
   const video = item ? isVideo(item) : false
+
+  // About one-minute blocks, cut at line starts: a block holds the lines starting in its minute.
+  const blocks = useMemo(() => {
+    const out: { a: number; b: number; s: number; e: number }[] = []
+    const lineBlock: number[] = []
+    let key = -1
+    cues.forEach((c, i) => {
+      const k = Math.floor(c.s / BLOCK_SEC)
+      if (k !== key || out.length === 0) {
+        out.push({ a: i, b: i, s: c.s, e: c.e })
+        key = k
+      } else {
+        out[out.length - 1].b = i
+        out[out.length - 1].e = c.e
+      }
+      lineBlock[i] = out.length - 1
+    })
+    // A block runs until the next one starts.
+    for (let k = 0; k + 1 < out.length; k++) out[k].e = out[k + 1].s
+    return { list: out, lineBlock }
+  }, [cues])
+
+  // Load the saved counters once the item is in.
+  useEffect(() => {
+    if (!item) return
+    const n = item.cues.length
+    const m = new Uint8Array(n)
+    if (item.watchMarks && item.watchMarks.length === n) for (let i = 0; i < n; i++) m[i] = item.watchMarks.charCodeAt(i) === 49 ? 1 : 0
+    marks.current = m
+    marked.current = m.reduce((x, v) => x + v, 0)
+    heardSec.current = new Float32Array(n)
+    minuteHeardSec.current = new Float32Array(n)
+    watchCountRef.current = item.watchCount ?? 0
+    minuteCountsRef.current = [...(item.minuteCounts ?? [])]
+    setWatchCount(watchCountRef.current)
+    setWatchPct(n ? Math.floor((marked.current / n) * 100) : 0)
+  }, [item])
 
   // A complete range, ordered start → end.
   const range = useMemo(() => {
@@ -255,6 +318,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const seekTo = (t: number) => {
     const m = media.current
     if (!m) return
+    prevT.current = null
     pendingSeek.current = { to: t, from: m.currentTime, until: performance.now() + 1500 }
     const go = () => {
       try {
@@ -279,6 +343,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       setEachShown(1)
       const t = cues[i].s
       setCur(i)
+      if (repeatRef.current === 'minute') startMinutePass(blocks.lineBlock[i] ?? 0)
       if (needsFresh.current) {
         freshPlayAt(t)
         return
@@ -334,6 +399,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const url = URL.createObjectURL(memBlob.current ?? item.audio)
     extraUrls.current.push(url)
     resumeAt.current = { t, play: false }
+    prevT.current = null
     ownPauseAt.current = performance.now()
     m.src = url
     // play() inside the same tap keeps iOS's permission; the seek happens once metadata arrives.
@@ -424,13 +490,72 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     if (media.current) media.current.loop = repeat === 'all'
   }, [repeat, src])
 
+  const saveCounts = () => {
+    let str = ''
+    for (let i = 0; i < marks.current.length; i++) str += marks.current[i] ? '1' : '0'
+    db.items
+      .update(id, { watchCount: watchCountRef.current, watchMarks: str, minuteCounts: minuteCountsRef.current })
+      .catch(() => {})
+  }
+
+  const showMinute = (blk: number) => {
+    const B = blocks.list[blk]
+    const size = B ? B.b - B.a + 1 : 1
+    setMinuteShown({ blk, count: minuteCountsRef.current[blk] ?? 0, pct: Math.floor((minuteSet.current.size / size) * 100) })
+  }
+
+  const startMinutePass = (blk: number) => {
+    minuteBlk.current = blk
+    minuteSet.current = new Set()
+    minuteHeardSec.current = new Float32Array(cues.length)
+    showMinute(blk)
+  }
+
+  // Credit d seconds of normal playback ending at time t to the line being played.
+  const credit = (t: number, d: number) => {
+    const mid = t - d / 2
+    const i = idxAt(mid)
+    const c = cues[i]
+    if (!c || mid > c.e) return
+    const len = c.e - c.s
+    const need = Math.min(len * HEARD_SHARE, Math.max(0.05, len - 0.3))
+    heardSec.current[i] += d
+    if (!marks.current[i] && heardSec.current[i] >= need) {
+      log(`heard line ${i}`)
+      marks.current[i] = 1
+      marked.current += 1
+      const n = marks.current.length
+      if (marked.current >= n) {
+        // Every line heard: one more time through the whole item.
+        watchCountRef.current += 1
+        marks.current.fill(0)
+        heardSec.current.fill(0)
+        marked.current = 0
+        setWatchCount(watchCountRef.current)
+        showMsg(`全体を通して${watchCountRef.current}回聞きました。`)
+        saveCounts()
+      }
+      setWatchPct(Math.floor((marked.current / n) * 100))
+    }
+    if (repeatRef.current === 'minute') {
+      minuteHeardSec.current[i] += d
+      if (!minuteSet.current.has(i) && minuteHeardSec.current[i] >= need && blocks.lineBlock[i] === minuteBlk.current) {
+        minuteSet.current.add(i)
+        showMinute(minuteBlk.current)
+      }
+    }
+  }
+
   // Jump back inside the media for a repeat, remembering the target so stale reports are skipped.
   const loopTo = (t: number) => {
     const m = media.current
     if (!m) return
+    prevT.current = null
     pendingSeek.current = { to: t, from: m.currentTime, until: performance.now() + 1500 }
     log(`loop→${t.toFixed(2)} (${repeat})`)
+    const ended = m.ended
     m.currentTime = t
+    if (ended) m.play().catch(() => showMsg('再生ボタンを押すと続きを再生します。'))
   }
 
   // A line "ends" slightly before its end time, so the check runs before idxAt() moves on to the next line.
@@ -450,18 +575,43 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       if (m.seeking) return
       // Landed once the reported time is nearer the target than the position we left
       // (a stale report repeats the old position, however short the line is).
-      const landed = Math.abs(t - ps.to) + 0.02 < Math.abs(t - ps.from)
+      // A seek to (almost) where we already were has nothing stale to tell apart.
+      const landed = Math.abs(ps.to - ps.from) < 0.3 || Math.abs(t - ps.to) + 0.02 < Math.abs(t - ps.from)
       if (landed || performance.now() > ps.until) pendingSeek.current = null
       else return
     }
-    if (repeat === 'line' && lineLoop.current >= 0 && cues[lineLoop.current] && t >= cues[lineLoop.current].e - END_EPS) {
+    const prev = prevT.current
+    prevT.current = t
+    if (prev != null && (!m.paused || m.ended)) {
+      const d = t - prev
+      // Normal progress only: a jump back or a big leap forward is a seek, not listening.
+      if (d > 0 && d < 1.5 * Math.max(1, m.playbackRate)) credit(t, d)
+    }
+    const live = !m.paused || m.ended
+    // Near the very end of the media, loop a little early: the media may stop before the next report.
+    const endEps = (e: number) => (dur > 0 && e >= dur - 0.05 ? 0.35 : END_EPS)
+    if (repeat === 'minute' && live) {
+      const B = blocks.list[minuteBlk.current]
+      if (B && t >= B.e - endEps(B.e)) {
+        let full = true
+        for (let k = B.a; k <= B.b; k++) if (!minuteSet.current.has(k)) full = false
+        if (full) {
+          minuteCountsRef.current[minuteBlk.current] = (minuteCountsRef.current[minuteBlk.current] ?? 0) + 1
+          saveCounts()
+        }
+        startMinutePass(minuteBlk.current)
+        loopTo(B.s)
+        return
+      }
+    }
+    if (repeat === 'line' && lineLoop.current >= 0 && cues[lineLoop.current] && t >= cues[lineLoop.current].e - endEps(cues[lineLoop.current].e)) {
       loopTo(cues[lineLoop.current].s)
       return
     }
-    if (repeat === 'each' && !m.paused) {
+    if (repeat === 'each' && live) {
       const li = lineLoop.current
       const c = cues[li]
-      if (c && eachDone.current !== li && t >= c.e - END_EPS) {
+      if (c && eachDone.current !== li && t >= c.e - endEps(c.e)) {
         if (eachCount.current < eachN) {
           eachCount.current += 1
           setEachShown(eachCount.current)
@@ -472,7 +622,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
         eachDone.current = li
       }
     }
-    if (repeat === 'range' && range && !m.paused && t >= range.e - END_EPS) {
+    if (repeat === 'range' && range && live && t >= range.e - endEps(range.e)) {
       loopTo(range.s)
       setLoops((n) => n + 1)
       return
@@ -482,6 +632,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     if (i !== cur) {
       setCur(i)
       if (repeat !== 'line') lineLoop.current = i
+      if (repeat === 'minute' && i >= 0 && blocks.lineBlock[i] !== minuteBlk.current) startMinutePass(blocks.lineBlock[i])
       if (i !== eachDone.current) {
         eachDone.current = -1
         eachCount.current = 1
@@ -491,6 +642,10 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     if (Math.abs(t - lastSaved.current) > 5) {
       lastSaved.current = t
       db.items.update(id, { lastPos: t }).catch(() => {})
+    }
+    if (performance.now() - lastCountSave.current > 10000) {
+      lastCountSave.current = performance.now()
+      saveCounts()
     }
   }
 
@@ -593,6 +748,11 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       setEachShown(1)
     }
     if (r === 'range' && !range) showMsg('行を長押しして、区間の始点（A）を決めてください。')
+    if (r === 'minute') {
+      repeatRef.current = 'minute'
+      const i = Math.max(0, idxAt(m?.currentTime ?? 0))
+      startMinutePass(blocks.lineBlock[i] ?? 0)
+    }
   }
   const cycleRate = () => {
     const n = (rateIdx + 1) % RATES.length
@@ -665,6 +825,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
         showMsg('iPhoneの割り込みで一時停止しました。再生ボタンで続きから再生できます。')
       }
       setPlaying(false)
+      saveCounts()
       if (media.current) db.items.update(id, { lastPos: media.current.currentTime }).catch(() => {})
     },
     onLoadedMetadata: (e: React.SyntheticEvent<HTMLMediaElement>) => {
@@ -716,6 +877,9 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       <header className="reader-head">
         <button className="back" onClick={onBack}>‹ 再生リスト</button>
         <h1>{item.title}</h1>
+        <p className="listen-stats" aria-live="polite">
+          通し <strong>{watchCount}</strong>回 ・ 今回 {watchPct}%
+        </p>
         {!video && (
           <p className="sub">
             行をタップで再生、長押しで区間リピートを設定できます。
@@ -887,6 +1051,35 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
             </div>
             <button className="btn rate" onClick={cycleRate}>{RATES[rateIdx][1]}</button>
           </div>
+          {repeat === 'minute' && blocks.list.length > 0 && (
+            <div className="minute-row">
+              <button
+                className="round small"
+                aria-label="前の1分"
+                disabled={minuteShown.blk <= 0}
+                onClick={() => playFrom(blocks.list[Math.max(0, minuteShown.blk - 1)].a)}
+              >
+                ‹
+              </button>
+              <div className="minute-info">
+                <span className="minute-span">
+                  {fmt(blocks.list[minuteShown.blk]?.s)}–{fmt(blocks.list[minuteShown.blk]?.e)}
+                  <span className="minute-of"> （{minuteShown.blk + 1}/{blocks.list.length}）</span>
+                </span>
+                <span className="minute-count">
+                  この区間 <strong>{minuteShown.count}</strong>回 ・ 今回 {minuteShown.pct}%
+                </span>
+              </div>
+              <button
+                className="round small"
+                aria-label="次の1分"
+                disabled={minuteShown.blk >= blocks.list.length - 1}
+                onClick={() => playFrom(blocks.list[Math.min(blocks.list.length - 1, minuteShown.blk + 1)].a)}
+              >
+                ›
+              </button>
+            </div>
+          )}
           {repeat === 'each' && (
             <div className="each-row">
               <span>1文を</span>
@@ -916,7 +1109,12 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
             </button>
           )}
           <p className="hint">
-            {msg || (repeat === 'each' ? `各文を${eachN}回ずつ再生してから、次の文に進みます` : '行を長押しで A（始点）→ もう一度長押しで B（終点）')}
+            {msg ||
+              (repeat === 'each'
+                ? `各文を${eachN}回ずつ再生してから、次の文に進みます`
+                : repeat === 'minute'
+                  ? '約1分ごとの区間を繰り返します。区間を最後まで聞くと1回と数えます'
+                  : '行を長押しで A（始点）→ もう一度長押しで B（終点）')}
           </p>
         </div>
       </div>

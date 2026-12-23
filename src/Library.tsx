@@ -54,6 +54,7 @@ export default function Library({ onOpen }: { onOpen: (id: number) => void }) {
                 <span className="lib-title">{it.title}</span>
                 <span className="lib-meta">
                   {it.cues.length}行{it.duration ? ` ・ ${fmt(it.duration)}` : ''}
+                  {` ・ 通し ${it.watchCount ?? 0}回`}
                   {it.lastPos ? ` ・ 続きから ${fmt(it.lastPos)}` : ''}
                 </span>
               </button>

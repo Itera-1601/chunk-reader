@@ -220,6 +220,16 @@ mark { background: var(--accent-soft); color: inherit; border-radius: 3px; }
 .seg.repeat button { flex: 1; padding: 9px 0; }
 .seg.repeat button.range-btn[aria-pressed="true"] { background: var(--range-strong); color: var(--on-range); }
 .btn.rate { min-height: 38px; padding: 8px 12px; font-weight: 600; background: var(--bg); }
+.listen-stats { margin: 2px 0 0; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.listen-stats strong { color: var(--accent); font-size: 15px; }
+.minute-row { display: flex; align-items: center; gap: 10px; }
+.round.small { width: 36px; height: 36px; font-size: 20px; line-height: 1; }
+.round:disabled { opacity: .35; }
+.minute-info { flex: 1; min-width: 0; display: grid; gap: 1px; text-align: center; }
+.minute-span { font: 600 14px var(--f-mono); font-variant-numeric: tabular-nums; }
+.minute-of { font: 400 12px var(--f-ui); color: var(--muted); }
+.minute-count { font-size: 12px; color: var(--muted); }
+.minute-count strong { color: var(--accent); font-size: 14px; }
 .each-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--fg); }
 .seg.each-n button { padding: 6px 12px; }
 .each-progress { margin-left: auto; font: 600 13px var(--f-mono); color: var(--accent); font-variant-numeric: tabular-nums; }

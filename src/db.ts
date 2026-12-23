@@ -15,6 +15,12 @@ export type Item = {
   /** Saved A–B repeat range, as cue indexes (inclusive). */
   rangeA?: number
   rangeB?: number
+  /** Times the whole item was heard (every line, across sessions). */
+  watchCount?: number
+  /** Lines heard in the current pass, one '0'/'1' per line. */
+  watchMarks?: string
+  /** Completed listens per one-minute block, by block index. */
+  minuteCounts?: number[]
 }
 
 export const isVideo = (it: Pick<Item, 'audio' | 'audioName'>) =>
