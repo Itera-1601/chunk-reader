@@ -147,7 +147,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   const eachDone = useRef(-1)
   // A seek we just made. iOS can report the pre-seek time once more after a seek;
   // those stale reports are ignored until the position actually lands near the target.
-  const pendingSeek = useRef<{ to: number; from: number; until: number } | null>(null)
+  const pendingSeek = useRef<{ to: number; from: number; at: number; until: number } | null>(null)
   const listRef = useRef<HTMLOListElement>(null)
   const lastSaved = useRef(0)
   const retried = useRef(false)
@@ -155,6 +155,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   // Listening counts. Time is credited to a line only while it plays on normally
   // (no seek, no loop jump), so skipped lines are never counted.
   const prevT = useRef<number | null>(null)
+  const prevWallAt = useRef(0)
   const heardSec = useRef<Float32Array>(new Float32Array(0))
   const marks = useRef<Uint8Array>(new Uint8Array(0))
   const marked = useRef(0)
@@ -319,7 +320,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const m = media.current
     if (!m) return
     prevT.current = null
-    pendingSeek.current = { to: t, from: m.currentTime, until: performance.now() + 1500 }
+    pendingSeek.current = { to: t, from: m.currentTime, at: performance.now(), until: performance.now() + 1500 }
     const go = () => {
       try {
         m.currentTime = t
@@ -512,36 +513,40 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
   }
 
   // Credit d seconds of normal playback ending at time t to the line being played.
-  const credit = (t: number, d: number) => {
-    const mid = t - d / 2
-    const i = idxAt(mid)
-    const c = cues[i]
-    if (!c || mid > c.e) return
-    const len = c.e - c.s
-    const need = Math.min(len * HEARD_SHARE, Math.max(0.05, len - 0.3))
-    heardSec.current[i] += d
-    if (!marks.current[i] && heardSec.current[i] >= need) {
-      log(`heard line ${i}`)
-      marks.current[i] = 1
-      marked.current += 1
-      const n = marks.current.length
-      if (marked.current >= n) {
-        // Every line heard: one more time through the whole item.
-        watchCountRef.current += 1
-        marks.current.fill(0)
-        heardSec.current.fill(0)
-        marked.current = 0
-        setWatchCount(watchCountRef.current)
-        showMsg(`全体を通して${watchCountRef.current}回聞きました。`)
-        saveCounts()
+  // Credit the stretch [from, to] of normal playback to every line it overlaps,
+  // so short lines are not missed between sparse time reports.
+  const credit = (from: number, to: number) => {
+    let i = Math.max(0, idxAt(from))
+    for (; i < cues.length && cues[i].s < to; i++) {
+      const c = cues[i]
+      const ov = Math.min(to, c.e) - Math.max(from, c.s)
+      if (ov <= 0) continue
+      const len = c.e - c.s
+      const need = Math.min(len * HEARD_SHARE, Math.max(0.05, len - 0.3))
+      heardSec.current[i] += ov
+      if (!marks.current[i] && heardSec.current[i] >= need) {
+        marks.current[i] = 1
+        marked.current += 1
+        const n = marks.current.length
+        if (marked.current >= n) {
+          // Every line heard: one more time through the whole item.
+          watchCountRef.current += 1
+          marks.current.fill(0)
+          heardSec.current.fill(0)
+          marked.current = 0
+          setWatchCount(watchCountRef.current)
+          log(`whole listen #${watchCountRef.current}`)
+          showMsg(`全体を通して${watchCountRef.current}回聞きました。`)
+          saveCounts()
+        }
+        setWatchPct(Math.floor((marked.current / n) * 100))
       }
-      setWatchPct(Math.floor((marked.current / n) * 100))
-    }
-    if (repeatRef.current === 'minute') {
-      minuteHeardSec.current[i] += d
-      if (!minuteSet.current.has(i) && minuteHeardSec.current[i] >= need && blocks.lineBlock[i] === minuteBlk.current) {
-        minuteSet.current.add(i)
-        showMinute(minuteBlk.current)
+      if (repeatRef.current === 'minute' && blocks.lineBlock[i] === minuteBlk.current) {
+        minuteHeardSec.current[i] += ov
+        if (!minuteSet.current.has(i) && minuteHeardSec.current[i] >= need) {
+          minuteSet.current.add(i)
+          showMinute(minuteBlk.current)
+        }
       }
     }
   }
@@ -551,7 +556,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     const m = media.current
     if (!m) return
     prevT.current = null
-    pendingSeek.current = { to: t, from: m.currentTime, until: performance.now() + 1500 }
+    pendingSeek.current = { to: t, from: m.currentTime, at: performance.now(), until: performance.now() + 1500 }
     log(`loop→${t.toFixed(2)} (${repeat})`)
     const ended = m.ended
     m.currentTime = t
@@ -579,13 +584,26 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
       const landed = Math.abs(ps.to - ps.from) < 0.3 || Math.abs(t - ps.to) + 0.02 < Math.abs(t - ps.from)
       if (landed || performance.now() > ps.until) pendingSeek.current = null
       else return
+      if (landed) {
+        // Count from the seek target: with the screen off the first report can come seconds later.
+        prevT.current = ps.to
+        prevWallAt.current = ps.at
+      }
     }
     const prev = prevT.current
+    const now = performance.now()
+    const prevWall = prevWallAt.current
     prevT.current = t
+    prevWallAt.current = now
     if (prev != null && (!m.paused || m.ended)) {
       const d = t - prev
-      // Normal progress only: a jump back or a big leap forward is a seek, not listening.
-      if (d > 0 && d < 1.5 * Math.max(1, m.playbackRate)) credit(t, d)
+      // Normal progress = the media moved about as far as the clock did (at the current speed).
+      // With the screen off iOS reports rarely, so a big step can still be real listening;
+      // Media never plays faster than the clock; moving further than that is a seek.
+      // (Moving less is fine: loading or a stall after a seek.)
+      const expected = ((now - prevWall) / 1000) * m.playbackRate
+      if (d > 0 && d <= expected * 1.15 + 0.6) credit(prev, t)
+      else if (d > 0) log(`not counted: moved ${d.toFixed(2)}s in ${expected.toFixed(2)}s`)
     }
     const live = !m.paused || m.ended
     // Near the very end of the media, loop a little early: the media may stop before the next report.
@@ -599,6 +617,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
           minuteCountsRef.current[minuteBlk.current] = (minuteCountsRef.current[minuteBlk.current] ?? 0) + 1
           saveCounts()
         }
+        log(`minute block ${minuteBlk.current + 1}: ${full ? 'counted' : `not counted, heard ${minuteSet.current.size}/${B.b - B.a + 1}`}`)
         startMinutePass(minuteBlk.current)
         loopTo(B.s)
         return
@@ -812,7 +831,11 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
     onVolumeChange: () => log('volumechange'),
     onEmptied: () => log('emptied'),
     onAbort: () => log('abort'),
-    onEnded: () => log('ended'),
+    onEnded: () => {
+      log('ended')
+      // The last time report before the end can be skipped (e.g. screen off): settle the end here.
+      onTime()
+    },
     onPause: () => {
       const m = media.current
       const own = performance.now() - ownPauseAt.current < 1500
@@ -1027,6 +1050,7 @@ export default function Reader({ id, onBack }: { id: number; onBack: () => void 
               onChange={(e) => {
                 const m = media.current
                 if (!m || !dur) return
+                prevT.current = null
                 m.currentTime = (Number(e.target.value) / 1000) * dur
                 lineLoop.current = idxAt(m.currentTime)
               }}
